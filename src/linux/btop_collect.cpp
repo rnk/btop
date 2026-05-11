@@ -272,6 +272,96 @@ namespace Gpu {
 
 		uint32_t version_major = 0;
 
+		//? AMD SMI (libamd_smi) types — used when librocm_smi64 is unavailable
+		#define AMDSMI_STATUS_SUCCESS       0
+		#define AMDSMI_MEM_TYPE_VRAM        0
+		#define AMDSMI_TEMPERATURE_TYPE_EDGE 0
+		#define AMDSMI_TEMP_CURRENT         0
+		#define AMDSMI_TEMP_MAX             1
+		#define AMDSMI_CLK_TYPE_GFX         0
+		#define AMDSMI_CLK_TYPE_MEM         4
+		#define AMDSMI_INIT_AMD_GPUS        2
+
+		typedef int amdsmi_status_t;
+		typedef void* amdsmi_processor_handle;
+		typedef void* amdsmi_socket_handle;
+
+		struct amdsmi_asic_info_t {
+			char market_name[256];
+			uint32_t vendor_id;
+			char vendor_name[256];
+			uint32_t subvendor_id;
+			uint64_t device_id;
+			uint32_t rev_id;
+			char asic_serial[256];
+			uint32_t oam_id;
+			uint32_t num_of_compute_units;
+			uint8_t  _pad0[4];
+			uint64_t target_graphics_version;
+			uint32_t subsystem_id;
+			uint32_t reserved[21];
+		};
+
+		struct amdsmi_power_cap_info_t {
+			uint64_t power_cap;
+			uint64_t default_power_cap;
+			uint64_t dpm_cap;
+			uint64_t min_power_cap;
+			uint64_t max_power_cap;
+			uint64_t reserved[3];
+		};
+
+		struct amdsmi_power_info_t {
+			uint64_t socket_power;
+			uint32_t current_socket_power;
+			uint32_t average_socket_power;
+			uint64_t gfx_voltage;
+			uint64_t soc_voltage;
+			uint64_t mem_voltage;
+			uint32_t power_limit;
+			uint8_t  _pad0[4];
+			uint64_t reserved[18];
+		};
+
+		struct amdsmi_clk_info_t {
+			uint32_t clk;
+			uint32_t min_clk;
+			uint32_t max_clk;
+			uint8_t  clk_locked;
+			uint8_t  clk_deep_sleep;
+			uint8_t  _pad0[2];
+			uint32_t reserved[4];
+		};
+
+		struct amdsmi_engine_usage_t {
+			uint32_t gfx_activity;
+			uint32_t umc_activity;
+			uint32_t mm_activity;
+			uint32_t reserved[13];
+		};
+
+		//? AMD SMI function pointers
+		amdsmi_status_t (*amdsmi_init)(uint64_t);
+		amdsmi_status_t (*amdsmi_shut_down)();
+		amdsmi_status_t (*amdsmi_get_socket_handles)(uint32_t*, amdsmi_socket_handle*);
+		amdsmi_status_t (*amdsmi_get_processor_handles)(amdsmi_socket_handle, uint32_t*, amdsmi_processor_handle*);
+		amdsmi_status_t (*amdsmi_get_gpu_asic_info)(amdsmi_processor_handle, amdsmi_asic_info_t*);
+		amdsmi_status_t (*amdsmi_get_power_cap_info)(amdsmi_processor_handle, uint32_t, amdsmi_power_cap_info_t*);
+		amdsmi_status_t (*amdsmi_get_power_info)(amdsmi_processor_handle, amdsmi_power_info_t*);
+		amdsmi_status_t (*amdsmi_get_temp_metric)(amdsmi_processor_handle, uint32_t, uint32_t, int64_t*);
+		amdsmi_status_t (*amdsmi_get_gpu_activity)(amdsmi_processor_handle, amdsmi_engine_usage_t*);
+		amdsmi_status_t (*amdsmi_get_clock_info)(amdsmi_processor_handle, uint32_t, amdsmi_clk_info_t*);
+		amdsmi_status_t (*amdsmi_get_gpu_memory_total)(amdsmi_processor_handle, uint32_t, uint64_t*);
+		amdsmi_status_t (*amdsmi_get_gpu_memory_usage)(amdsmi_processor_handle, uint32_t, uint64_t*);
+		amdsmi_status_t (*amdsmi_get_gpu_pci_throughput)(amdsmi_processor_handle, uint64_t*, uint64_t*, uint64_t*);
+		struct amdsmi_bdf_t { uint64_t as_uint; };
+		amdsmi_status_t (*amdsmi_get_gpu_device_bdf)(amdsmi_processor_handle, amdsmi_bdf_t*);
+
+		bool use_amdsmi = false;
+		vector<amdsmi_processor_handle> amdsmi_handles;
+		vector<string> amdsmi_sysfs_base;   // /sys/bus/pci/devices/XXXX:XX:XX.X/
+		vector<string> amdsmi_sysfs_hwmon;  // hwmon subdirectory path
+
 		//? Data
 		void* rsmi_dl_handle;
 	#endif
@@ -1557,8 +1647,146 @@ namespace Gpu {
  			}
 
 			if (!rsmi_dl_handle) {
-				Logger::info("Failed to load librocm_smi64.so, AMD GPUs will not be detected: {}", dlerror());
-				return false;
+				Logger::info("Failed to load librocm_smi64.so, trying libamd_smi: {}", dlerror());
+
+				//? Fall back to libamd_smi (replaces librocm_smi64 in newer ROCm)
+				const array libAmdAlts = {
+					"libamd_smi.so",
+					"libamd_smi.so.26", // Fedora 44+
+				};
+				for (const auto& l : libAmdAlts) {
+					rsmi_dl_handle = dlopen(l, RTLD_LAZY);
+					if (rsmi_dl_handle != nullptr) {
+						use_amdsmi = true;
+						break;
+					}
+				}
+
+				if (!rsmi_dl_handle) {
+					Logger::info("Failed to load libamd_smi, AMD GPUs will not be detected: {}", dlerror());
+					return false;
+				}
+			}
+
+			if (use_amdsmi) {
+				//? Load AMD SMI symbols
+				auto load_sym = [&](const char sym_name[]) {
+					(void)dlerror();
+					auto sym = dlsym(rsmi_dl_handle, sym_name);
+					auto err = dlerror();
+					if (err != nullptr) {
+						Logger::error("AMD SMI: Couldn't find function {}: {}", sym_name, err);
+						return (void*)nullptr;
+					} else return sym;
+				};
+
+				#define LOAD_SYM(NAME) if ((NAME = (decltype(NAME))load_sym(#NAME)) == nullptr) return false
+				LOAD_SYM(amdsmi_init);
+				LOAD_SYM(amdsmi_shut_down);
+				LOAD_SYM(amdsmi_get_socket_handles);
+				LOAD_SYM(amdsmi_get_processor_handles);
+				LOAD_SYM(amdsmi_get_gpu_asic_info);
+				LOAD_SYM(amdsmi_get_power_cap_info);
+				LOAD_SYM(amdsmi_get_power_info);
+				LOAD_SYM(amdsmi_get_temp_metric);
+				LOAD_SYM(amdsmi_get_gpu_activity);
+				LOAD_SYM(amdsmi_get_clock_info);
+				LOAD_SYM(amdsmi_get_gpu_memory_total);
+				LOAD_SYM(amdsmi_get_gpu_memory_usage);
+				LOAD_SYM(amdsmi_get_gpu_pci_throughput);
+				#undef LOAD_SYM
+
+				amdsmi_status_t result = amdsmi_init(AMDSMI_INIT_AMD_GPUS);
+				if (result != AMDSMI_STATUS_SUCCESS) {
+					Logger::debug("Failed to initialize AMD SMI, AMD GPUs will not be detected");
+					return false;
+				}
+
+				//? Enumerate sockets → processors (two-step: count then fill)
+				uint32_t socket_count = 0;
+				result = amdsmi_get_socket_handles(&socket_count, nullptr);
+				if (result != AMDSMI_STATUS_SUCCESS || socket_count == 0) {
+					Logger::warning("AMD SMI: Failed to get socket count ({})", (int)result);
+					amdsmi_shut_down();
+					return false;
+				}
+				Logger::info("AMD SMI: Found {} socket(s)", socket_count);
+
+				vector<amdsmi_socket_handle> socket_arr(socket_count);
+				result = amdsmi_get_socket_handles(&socket_count, socket_arr.data());
+				if (result != AMDSMI_STATUS_SUCCESS) {
+					Logger::warning("AMD SMI: Failed to get socket handles ({})", (int)result);
+					amdsmi_shut_down();
+					return false;
+				}
+
+				for (uint32_t s = 0; s < socket_count; ++s) {
+					uint32_t proc_count = 0;
+					result = amdsmi_get_processor_handles(socket_arr[s], &proc_count, nullptr);
+					if (result != AMDSMI_STATUS_SUCCESS || proc_count == 0) continue;
+
+					vector<amdsmi_processor_handle> procs(proc_count);
+					result = amdsmi_get_processor_handles(socket_arr[s], &proc_count, procs.data());
+					if (result != AMDSMI_STATUS_SUCCESS) continue;
+
+					Logger::info("AMD SMI: Socket {} has {} processor(s)", s, proc_count);
+					for (auto& h : procs)
+						amdsmi_handles.push_back(h);
+				}
+
+				device_count = (uint32_t)amdsmi_handles.size();
+				if (device_count == 0) {
+					Logger::info("AMD SMI: No GPU devices found");
+					amdsmi_shut_down();
+					return false;
+				}
+
+				//? Find sysfs paths for kernel driver fallback (iGPUs often lack AMD SMI support)
+				amdsmi_get_gpu_device_bdf = (decltype(amdsmi_get_gpu_device_bdf))dlsym(rsmi_dl_handle, "amdsmi_get_gpu_device_bdf");
+				(void)dlerror();
+				for (auto& h : amdsmi_handles) {
+					string base, hwmon;
+					if (amdsmi_get_gpu_device_bdf) {
+						amdsmi_bdf_t bdf{};
+						if (amdsmi_get_gpu_device_bdf(h, &bdf) == AMDSMI_STATUS_SUCCESS) {
+							uint32_t fn  =  bdf.as_uint & 0x7;
+							uint32_t dev = (bdf.as_uint >> 3) & 0x1f;
+							uint32_t bus = (bdf.as_uint >> 8) & 0xff;
+							uint32_t dom = (bdf.as_uint >> 16) & 0xffff;
+							base = fmt::format("/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{}/", dom, bus, dev, fn);
+						}
+					}
+					if (base.empty()) {
+						//? Fallback: find first PCI device with gpu_busy_percent (AMD GPU)
+						try {
+							for (const auto& e : fs::directory_iterator("/sys/bus/pci/devices/")) {
+								if (fs::exists(e.path() / "gpu_busy_percent")) {
+									base = e.path().string() + "/";
+									break;
+								}
+							}
+						} catch (...) {}
+					}
+					if (!base.empty()) {
+						try {
+							for (const auto& e : fs::directory_iterator(base + "hwmon/")) {
+								if (fs::exists(e.path() / "temp1_input")) {
+									hwmon = e.path().string() + "/";
+									break;
+								}
+							}
+						} catch (...) {}
+						Logger::info("AMD SMI: GPU sysfs base={} hwmon={}", base, hwmon.empty() ? "(none)" : hwmon);
+					}
+					amdsmi_sysfs_base.push_back(base);
+					amdsmi_sysfs_hwmon.push_back(hwmon);
+				}
+
+				gpus.resize(gpus.size() + device_count);
+				gpu_names.resize(gpus.size() + device_count);
+				initialized = true;
+				Rsmi::collect<1>(gpus.data() + Nvml::device_count);
+				return true;
 			}
 
 			auto load_rsmi_sym = [&](const char sym_name[]) {
@@ -1655,6 +1883,18 @@ namespace Gpu {
 
 		bool shutdown() {
 			if (!initialized) return false;
+		#if !defined(RSMI_STATIC)
+			if (use_amdsmi) {
+				if (amdsmi_shut_down() == AMDSMI_STATUS_SUCCESS) {
+					initialized = false;
+					amdsmi_handles.clear();
+					amdsmi_sysfs_base.clear();
+					amdsmi_sysfs_hwmon.clear();
+					dlclose(rsmi_dl_handle);
+				} else Logger::warning("Failed to shutdown AMD SMI");
+				return true;
+			}
+		#endif
     		if (rsmi_shut_down() == RSMI_STATUS_SUCCESS) {
 				initialized = false;
 			#if !defined(RSMI_STATIC)
@@ -1668,6 +1908,208 @@ namespace Gpu {
 		template <bool is_init>
 		bool collect(gpu_info* gpus_slice) { // raw pointer to vector data, size == device_count, offset by Nvml::device_count elements
 			if (!initialized) return false;
+
+		#if !defined(RSMI_STATIC)
+			if (use_amdsmi) {
+				//? Helper: read first integer from a sysfs file
+				auto sysfs_read = [](const string& path) -> std::optional<uint64_t> {
+					ifstream f(path);
+					if (!f.good()) return std::nullopt;
+					uint64_t v = 0; f >> v;
+					return f ? std::optional<uint64_t>{v} : std::nullopt;
+				};
+
+				for (uint32_t i = 0; i < device_count; ++i) {
+					amdsmi_processor_handle handle = amdsmi_handles[i];
+					amdsmi_status_t r;
+					const string& sbase = amdsmi_sysfs_base[i];
+					const string& shwmon = amdsmi_sysfs_hwmon[i];
+
+					if constexpr(is_init) {
+						//? Device name
+						amdsmi_asic_info_t asic{};
+						r = amdsmi_get_gpu_asic_info(handle, &asic);
+						if (r != AMDSMI_STATUS_SUCCESS)
+							Logger::warning("AMD SMI: Failed to get device name");
+						else gpu_names[Nvml::device_count + i] = string(asic.market_name);
+
+						//? Power cap (try AMD SMI, then hwmon power1_cap_max in microwatts)
+						amdsmi_power_cap_info_t cap{};
+						r = amdsmi_get_power_cap_info(handle, 0, &cap);
+						if (r == AMDSMI_STATUS_SUCCESS && cap.max_power_cap > 0) {
+							gpus_slice[i].pwr_max_usage = (long long)(cap.max_power_cap / 1000);
+							gpu_pwr_total_max += gpus_slice[i].pwr_max_usage;
+						} else if (!shwmon.empty()) {
+							if (auto v = sysfs_read(shwmon + "power1_cap_max")) {
+								gpus_slice[i].pwr_max_usage = (long long)(*v / 1000); // µW → mW
+								gpu_pwr_total_max += gpus_slice[i].pwr_max_usage;
+							}
+						}
+
+						//? Temp max (try AMD SMI, then hwmon temp1_max in millidegrees)
+						int64_t temp_max = 0;
+						r = amdsmi_get_temp_metric(handle, AMDSMI_TEMPERATURE_TYPE_EDGE, AMDSMI_TEMP_MAX, &temp_max);
+						if (r == AMDSMI_STATUS_SUCCESS)
+							gpus_slice[i].temp_max = (long long)temp_max; // °C
+						else if (!shwmon.empty()) {
+							if (auto v = sysfs_read(shwmon + "temp1_max"))
+								gpus_slice[i].temp_max = (long long)(*v / 1000); // m°C → °C
+						}
+
+						gpus_slice[i].supported_functions.encoder_utilization = false;
+						gpus_slice[i].supported_functions.decoder_utilization = false;
+						gpus_slice[i].supported_functions.pwr_state = false;
+					}
+
+					//? GPU & memory utilization (single activity call covers both)
+					amdsmi_engine_usage_t eng{};
+					r = amdsmi_get_gpu_activity(handle, &eng);
+
+					if (gpus_slice[i].supported_functions.gpu_utilization) {
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].gpu_percent.at("gpu-totals").push_back((long long)eng.gfx_activity);
+						} else if (!sbase.empty()) {
+							if (auto v = sysfs_read(sbase + "gpu_busy_percent"))
+								gpus_slice[i].gpu_percent.at("gpu-totals").push_back((long long)*v);
+							else if constexpr(is_init) gpus_slice[i].supported_functions.gpu_utilization = false;
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.gpu_utilization = false;
+						}
+					}
+
+					if (gpus_slice[i].supported_functions.mem_utilization) {
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].mem_utilization_percent.push_back((long long)eng.umc_activity);
+						} else if (!sbase.empty()) {
+							if constexpr(!is_init) {
+								if (gpus_slice[i].mem_total > 0) {
+									if (auto v = sysfs_read(sbase + "mem_info_vram_used")) {
+										long long pct = (long long)round((double)*v * 100.0 / (double)gpus_slice[i].mem_total);
+										gpus_slice[i].mem_utilization_percent.push_back(clamp(pct, 0ll, 100ll));
+									}
+								}
+							}
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.mem_utilization = false;
+						}
+					}
+
+					//? GPU clock (AMD SMI in MHz, hwmon freq1_input in Hz)
+					if (gpus_slice[i].supported_functions.gpu_clock) {
+						amdsmi_clk_info_t clk{};
+						r = amdsmi_get_clock_info(handle, AMDSMI_CLK_TYPE_GFX, &clk);
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].gpu_clock_speed = (long long)clk.clk;
+						} else if (!shwmon.empty()) {
+							if (auto v = sysfs_read(shwmon + "freq1_input"))
+								gpus_slice[i].gpu_clock_speed = (long long)(*v / 1000000); // Hz → MHz
+							else if constexpr(is_init) gpus_slice[i].supported_functions.gpu_clock = false;
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.gpu_clock = false;
+						}
+					}
+
+					//? Memory clock — no reliable sysfs fallback; disable if AMD SMI fails
+					if (gpus_slice[i].supported_functions.mem_clock) {
+						amdsmi_clk_info_t clk{};
+						r = amdsmi_get_clock_info(handle, AMDSMI_CLK_TYPE_MEM, &clk);
+						if (r == AMDSMI_STATUS_SUCCESS)
+							gpus_slice[i].mem_clock_speed = (long long)clk.clk;
+						else if constexpr(is_init) gpus_slice[i].supported_functions.mem_clock = false;
+					}
+
+					//? Power usage (AMD SMI in Watts, hwmon power1_average in microwatts)
+					if (gpus_slice[i].supported_functions.pwr_usage) {
+						amdsmi_power_info_t pwr{};
+						r = amdsmi_get_power_info(handle, &pwr);
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].pwr_usage = (long long)pwr.average_socket_power * 1000; // W → mW
+						} else if (!shwmon.empty()) {
+							auto v = sysfs_read(shwmon + "power1_average");
+							if (!v) v = sysfs_read(shwmon + "power1_input");
+							if (v) gpus_slice[i].pwr_usage = (long long)(*v / 1000); // µW → mW
+							else if constexpr(is_init) { gpus_slice[i].supported_functions.pwr_usage = false; }
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.pwr_usage = false;
+						}
+						if (gpus_slice[i].supported_functions.pwr_usage) {
+							if (gpus_slice[i].pwr_usage > gpus_slice[i].pwr_max_usage)
+								gpus_slice[i].pwr_max_usage = gpus_slice[i].pwr_usage;
+							if (gpus_slice[i].pwr_max_usage > 0)
+								gpus_slice[i].gpu_percent.at("gpu-pwr-totals").push_back(clamp((long long)round((double)gpus_slice[i].pwr_usage * 100.0 / (double)gpus_slice[i].pwr_max_usage), 0ll, 100ll));
+						}
+					}
+
+					//? GPU temperature (AMD SMI in °C, hwmon in millidegrees)
+					if (gpus_slice[i].supported_functions.temp_info) {
+						if (Config::getB("check_temp") or is_init) {
+							int64_t temp = 0;
+							r = amdsmi_get_temp_metric(handle, AMDSMI_TEMPERATURE_TYPE_EDGE, AMDSMI_TEMP_CURRENT, &temp);
+							if (r == AMDSMI_STATUS_SUCCESS) {
+								gpus_slice[i].temp.push_back((long long)temp); // °C
+							} else if (!shwmon.empty()) {
+								if (auto v = sysfs_read(shwmon + "temp1_input"))
+									gpus_slice[i].temp.push_back((long long)(*v / 1000)); // m°C → °C
+								else if constexpr(is_init) gpus_slice[i].supported_functions.temp_info = false;
+							} else {
+								if constexpr(is_init) gpus_slice[i].supported_functions.temp_info = false;
+							}
+						}
+					}
+
+					//? Memory total (AMD SMI in bytes, sysfs in bytes)
+					if (gpus_slice[i].supported_functions.mem_total) {
+						uint64_t total = 0;
+						r = amdsmi_get_gpu_memory_total(handle, AMDSMI_MEM_TYPE_VRAM, &total);
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].mem_total = total;
+						} else if (!sbase.empty()) {
+							if (auto v = sysfs_read(sbase + "mem_info_vram_total"))
+								gpus_slice[i].mem_total = *v;
+							else if constexpr(is_init) gpus_slice[i].supported_functions.mem_total = false;
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.mem_total = false;
+						}
+					}
+
+					//? Memory used (AMD SMI in bytes, sysfs in bytes)
+					if (gpus_slice[i].supported_functions.mem_used) {
+						uint64_t used = 0;
+						r = amdsmi_get_gpu_memory_usage(handle, AMDSMI_MEM_TYPE_VRAM, &used);
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].mem_used = used;
+						} else if (!sbase.empty()) {
+							if (auto v = sysfs_read(sbase + "mem_info_vram_used"))
+								gpus_slice[i].mem_used = *v;
+							else if constexpr(is_init) gpus_slice[i].supported_functions.mem_used = false;
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.mem_used = false;
+						}
+						if (gpus_slice[i].supported_functions.mem_used && gpus_slice[i].supported_functions.mem_total && gpus_slice[i].mem_total > 0)
+							gpus_slice[i].gpu_percent.at("gpu-vram-totals").push_back((long long)round((double)gpus_slice[i].mem_used * 100.0 / (double)gpus_slice[i].mem_total));
+					}
+
+					//? PCIe throughput
+					if ((gpus_slice[i].supported_functions.pcie_txrx and Config::getB("rsmi_measure_pcie_speeds")) or is_init) {
+						uint64_t tx = 0, rx = 0;
+						r = amdsmi_get_gpu_pci_throughput(handle, &tx, &rx, nullptr);
+						if (r == AMDSMI_STATUS_SUCCESS) {
+							gpus_slice[i].pcie_tx = (long long)tx;
+							gpus_slice[i].pcie_rx = (long long)rx;
+						} else {
+							if constexpr(is_init) gpus_slice[i].supported_functions.pcie_txrx = false;
+							gpus_slice[i].pcie_tx = -1;
+							gpus_slice[i].pcie_rx = -1;
+						}
+					} else {
+						gpus_slice[i].pcie_tx = -1;
+						gpus_slice[i].pcie_rx = -1;
+					}
+				}
+				return true;
+			}
+		#endif
+
 			rsmi_status_t result;
 
 			for (uint32_t i = 0; i < device_count; ++i) {
